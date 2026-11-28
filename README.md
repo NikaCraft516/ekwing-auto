@@ -5,6 +5,10 @@
 基于 **Chrome DevTools Protocol** 驱动真实浏览器（Edge / Chrome 均可），不注入脚本、不破解登录，
 只是把"人点页面"这件事自动化。全程只用 Python 标准库，无第三方依赖。
 
+> **相关项目**：[ekwing-auto-xposed](https://github.com/NikaCraft516/ekwing-auto-xposed) —— 同一件事的**手机端**实现。
+> 它是一个 LSPosed 模块（也可用 LSPatch 免 root 嵌入），直接在 App 进程内抓答案并作答，不需要电脑。
+> 两者互相独立：这边走浏览器调试端口，那边走 Android 进程内 hook。
+
 ---
 
 ## ⚠️ 免责声明
