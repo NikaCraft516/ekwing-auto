@@ -38,6 +38,7 @@ sys.path.insert(0, HERE)
 
 # 语音评测类：需要真人录音，工具直接跳过
 SPEECH_BIZ = {
+    "001": "找读目标句",
     "005": "读记词语",
     "008": "读记目标句",
     "525": "课文背诵",
@@ -67,27 +68,39 @@ DEFAULT_PARAM_TERM = "20260901"
 # 页面侧 JS 片段
 # --------------------------------------------------------------------------
 JS_TILE_RECT = r"""
-(function(name){
+(function(name, idx){
+  // 同一个作业里可能出现两个同名任务（比如两篇「词汇-短文选词填空」），
+  // 光按名字找会永远命中第一张卡片，把 B 篇的答案写进 A 篇。
+  // 所以先收集所有同名卡片的操作按钮，再按 idx 取第几个。
   var els=document.querySelectorAll('*');
+  var links=[];
   for(var i=0;i<els.length;i++){
     var e=els[i];
     if(e.children.length) continue;
     if((e.textContent||'').replace(/\s+/g,'')!==name) continue;
-    var box=e;
+    var box=e, hit=null;
     for(var k=0;k<5&&box;k++){
-      var links=box.querySelectorAll('a');
-      for(var j=0;j<links.length;j++){
-        var lt=(links[j].textContent||'').replace(/\s+/g,'');
-        if(lt!=='马上做'&&lt!=='再做一次') continue;
-        links[j].scrollIntoView({block:'center'});
-        var r=links[j].getBoundingClientRect();
-        if(r.width>0) return {x:r.left+r.width/2, y:r.top+r.height/2, action:lt};
+      var as=box.querySelectorAll('a');
+      for(var j=0;j<as.length;j++){
+        var lt=(as[j].textContent||'').replace(/\s+/g,'');
+        if(lt==='马上做'||lt==='再做一次'){ hit=as[j]; break; }
       }
+      if(hit) break;
       box=box.parentElement;
     }
+    if(hit && links.indexOf(hit)<0) links.push(hit);
   }
-  return null;
-})(%s)
+  var l=links[idx||0];
+  if(!l) return null;
+  l.scrollIntoView({block:'center'});
+  var r=l.getBoundingClientRect();
+  // 先直接 .click()：个别卡片用鼠标事件点不动（mousedown 会重渲染按钮），
+  // JS 点击反而稳定。没反应时 open_tile 会退回真实鼠标点击。
+  l.click();
+  if(r.width<=0) return null;
+  return {x:r.left+r.width/2, y:r.top+r.height/2,
+          action:(l.textContent||'').replace(/\s+/g,''), count:links.length};
+})(%s, %s)
 """
 
 JS_PANEL_TEXT = r"""
@@ -342,20 +355,31 @@ def clear_overlays(c):
         return 0
 
 
-def open_tile(c, name, timeout=12, retries=2):
-    """滚动到任务卡片并点"马上做/再做一次"，必要时刷新页面重试。"""
+def _wait_panel(c, seconds):
+    """等任务面板出现。"""
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        if c.eval(JS_HAS_PANEL):
+            return True
+        clear_overlays(c)
+        time.sleep(0.5)
+    return False
+
+
+def open_tile(c, name, index=0, timeout=12, retries=2):
+    """点开同名任务里的第 index 张卡片：先 JS 点击，再退回真实鼠标点击。"""
     for attempt in range(retries + 1):
         clear_overlays(c)
-        r = c.eval(JS_TILE_RECT % json.dumps(name))
+        r = c.eval(JS_TILE_RECT % (json.dumps(name), index))
         if not r:
             return False
-        real_click(c, r["x"], r["y"], 2.5)
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if c.eval(JS_HAS_PANEL):
-                return True
-            clear_overlays(c)
-            time.sleep(0.6)
+        # JS_TILE_RECT 已经 .click() 过一次
+        if _wait_panel(c, min(timeout, 6)):
+            return True
+        log("  · JS 点击没打开面板，改用鼠标点击")
+        real_click(c, r["x"], r["y"], 1.5)
+        if _wait_panel(c, timeout):
+            return True
         if attempt < retries:
             url = c.eval("location.href")
             log("  · 页面状态异常，刷新后重试（第 %d 次）" % (attempt + 1))
@@ -467,11 +491,11 @@ def vm_ids(c):
         return []
 
 
-def solve_task(c, name, items, dry=False):
+def solve_task(c, name, items, dry=False, index=0):
     """打开任务 → 锁定新出现的模型 → 识别题型（选择/填空）→ 作答 → 提交。"""
     log("  · 打开任务：%s" % name)
     before = vm_ids(c)
-    if not open_tile(c, name):
+    if not open_tile(c, name, index):
         return {"ok": False, "msg": "找不到任务卡片（可能被弹窗挡住或页面结构变了）"}
     if not start_task(c):
         log("  · 没有 START 按钮，直接作答")
@@ -563,11 +587,11 @@ def _do_fill(c, vid, items, dry=False):
     return submit(c)
 
 
-def solve_dictation(c, name, dry=False):
+def solve_dictation(c, name, dry=False, index=0):
     """词语听写：从 allData 取词，逐题输入。"""
     log("  · 打开任务：%s" % name)
     before = vm_ids(c)
-    if not open_tile(c, name):
+    if not open_tile(c, name, index):
         return {"ok": False, "msg": "找不到任务卡片"}
     if not start_task(c):
         log("  · 未点到 START，继续尝试")
@@ -628,7 +652,7 @@ def submit(c):
     txt = (c.eval(JS_PANEL_TEXT) or "").replace("\n", " ")
     m2 = re.search(r"用时[:：]\s*([0-9分秒]+)", txt)
     used = m2.group(1) if m2 else ""
-    m = re.search(r"等级[:：]\s*([A-E])", txt)
+    m = re.search(r"等级[:：]\s*([A-F])", txt)
     if m:
         return {"ok": True, "grade": m.group(1), "used": used, "msg": txt[:80]}
     # 词语听写这类题型的结果页只有「分数 + 答案对照表」，没有等级：
@@ -654,18 +678,19 @@ def list_tasks(c):
       if(!vm || !vm.list) return null;
       return vm.list.map(function(it){
         return {name: it.type_name, biz: it.biz, key: it.key,
-                code: it.type_code, ids: String(it.ids||'').slice(0,40)};
+                code: it.type_code, ids: String(it.ids||'').slice(0,40),
+                finish: it.finish};
       });
     })()
     """
     return c.eval(js) or []
 
 
-def inspect_task(c, name, save_dir):
+def inspect_task(c, name, save_dir, index=0):
     """导出一个任务的模型结构与 DOM 特征，供贡献者写题型适配。"""
     log("== 侦察：%s ==" % name)
     before = vm_ids(c)
-    if not open_tile(c, name):
+    if not open_tile(c, name, index):
         return {"ok": False, "msg": "找不到任务卡片"}
     start_task(c)
     time.sleep(1.5)
@@ -750,7 +775,12 @@ def main():
 
         log("\n作业共 %d 项：" % len(tasks))
         for t in tasks:
-            tag = "朗读(跳过)" if is_speech(t) else "自动"
+            if str(t.get("finish")) == "y":
+                tag = "已完成"
+            elif is_speech(t):
+                tag = "朗读(跳过)"
+            else:
+                tag = "自动"
             log("  - %-16s biz=%-4s %s" % (t["name"], t["biz"], tag))
         if args.list:
             return 0
@@ -766,17 +796,27 @@ def main():
         only = set(x.strip() for x in args.only.split(",")) if args.only else None
         os.makedirs(args.save_dir, exist_ok=True)
         results = []
+        seen_name = {}       # 同名任务计数：第几个「词汇-短文选词填空」
 
         for t in tasks:
             name, biz = t["name"], str(t["biz"])
+            index = seen_name.get(name, 0)
+            seen_name[name] = index + 1
             if is_speech(t):
                 results.append((name, "跳过（朗读类需真人）"))
+                continue
+            # 已经交过的任务再点「再做一次」打不开面板，直接跳过，
+            # 这样重复运行不会把 A 的任务重做坏
+            if str(t.get("finish")) == "y":
+                results.append((name, "已完成，跳过"))
                 continue
             if only and name not in only:
                 results.append((name, "未选中"))
                 continue
 
             log("\n== 处理：%s ==" % name)
+            if index:
+                log("  · 第 %d 个同名任务" % (index + 1))
             clear_overlays(c)
             data = fetch_content(c, t["key"], args.param_term)
             if data.get("errno") not in (0, "0"):
@@ -789,14 +829,14 @@ def main():
                 json.dump(data, f, ensure_ascii=False, indent=1)
 
             if biz in DICT_BIZ:      # 词语听写
-                r = solve_dictation(c, name, args.dry_run)
+                r = solve_dictation(c, name, args.dry_run, index)
             else:                    # 其余题型：打开后自动识别选择/填空
                 items = extract_items(data)
                 if not items:
                     results.append((name, "无题目数据"))
                     continue
                 log("  · 解析出 %d 题" % len(items))
-                r = solve_task(c, name, items, args.dry_run)
+                r = solve_task(c, name, items, args.dry_run, index)
 
             if r.get("ok"):
                 if r.get("grade"):
